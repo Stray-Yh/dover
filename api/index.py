@@ -501,6 +501,8 @@ class handler(BaseHTTPRequestHandler):
                 "service": "Stump Tag Reborn claim bot",
             },
         )
+
+    def do_POST(self):
     def do_POST(self):
 
         # REGISTER COMMAND
