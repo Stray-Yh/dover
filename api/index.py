@@ -482,6 +482,18 @@ class handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
+        # CONFIG FOR THE GAME (public values only)
+        if "config=1" in self.path:
+            self._send(
+                200,
+                {
+                    "playfabTitleId": os.environ.get("13CBFD", PLAYFAB_TITLE_ID),
+                    "photonAppIdRealtime": os.environ.get("3028a7ad-f0ad-4fad-a71d-c86dc5aa87d1", ""),
+                    "photonAppIdVoice": os.environ.get("5ecbdd7b-3257-4f9a-ada9-dd68d9ab5c8f", ""),
+                },
+            )
+            return
+
         self._send(
             200,
             {
@@ -489,7 +501,6 @@ class handler(BaseHTTPRequestHandler):
                 "service": "Stump Tag Reborn claim bot",
             },
         )
-
     def do_POST(self):
 
         # REGISTER COMMAND
