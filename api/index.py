@@ -487,9 +487,9 @@ class handler(BaseHTTPRequestHandler):
             self._send(
                 200,
                 {
-                    "playfabTitleId": os.environ.get("13CBFD", PLAYFAB_TITLE_ID),
-                    "photonAppIdRealtime": os.environ.get("3028a7ad-f0ad-4fad-a71d-c86dc5aa87d1", ""),
-                    "photonAppIdVoice": os.environ.get("5ecbdd7b-3257-4f9a-ada9-dd68d9ab5c8f", ""),
+                    "playfabTitleId": "13CBFD",
+                    "photonAppIdRealtime": "3028a7ad-f0ad-4fad-a71d-c86dc5aa87d1",
+                    "photonAppIdVoice": "5ecbdd7b-3257-4f9a-ada9-dd68d9ab5c8f",
                 },
             )
             return
