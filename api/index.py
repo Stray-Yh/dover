@@ -487,6 +487,7 @@ class handler(BaseHTTPRequestHandler):
             self._send(
                 200,
                 {
+                    "version": "v2",
                     "playfabTitleId": "13CBFD",
                     "photonAppIdRealtime": "3028a7ad-f0ad-4fad-a71d-c86dc5aa87d1",
                     "photonAppIdVoice": "5ecbdd7b-3257-4f9a-ada9-dd68d9ab5c8f",
