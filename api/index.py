@@ -1,15 +1,15 @@
-
 import json
 import os
 import re
 import traceback
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler
 
+from flask import Flask, request, jsonify
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 
+app = Flask(__name__)
 
 # DISCORD SETTINGS
 APPLICATION_ID = "1575698303562293258"
@@ -20,15 +20,15 @@ CLAIM_CHANNEL_ID = "1575697457264857228"
 PLAYFAB_TITLE_ID = "13CBFD"
 REWARD_ITEM_ID = "LMADW."
 
+# PUBLIC GAME CONFIG (safe to send to the game)
+PHOTON_APP_ID_REALTIME = "3028a7ad-f0ad-4fad-a71d-c86dc5aa87d1"
+PHOTON_APP_ID_VOICE = "5ecbdd7b-3257-4f9a-ada9-dd68d9ab5c8f"
+
 
 def env(name, default=None):
     value = os.environ.get(name, default)
-
     if not value or not str(value).strip():
-        raise RuntimeError(
-            f"Missing environment variable: {name}"
-        )
-
+        raise RuntimeError(f"Missing environment variable: {name}")
     return str(value).strip()
 
 
@@ -38,45 +38,27 @@ def json_bytes(value):
 
 def api_request(method, url, payload=None, headers=None, timeout=15):
     data = None if payload is None else json_bytes(payload)
-
     request_headers = {
         "Content-Type": "application/json",
         "User-Agent": "StumpTagRebornClaimBot/1.0",
     }
-
     if headers:
         request_headers.update(headers)
 
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers=request_headers,
-    )
-
+    req = urllib.request.Request(url, data=data, method=method, headers=request_headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
             raw = response.read()
             return json.loads(raw.decode("utf-8")) if raw else {}
-
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(
-            "utf-8",
-            errors="replace"
-        )
-
-        raise RuntimeError(
-            f"HTTP {exc.code}: {detail[:1000]}"
-        )
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code}: {detail[:1000]}")
 
 
 # UPSTASH REDIS
-# SET NX ensures two simultaneous claims cannot both start.
-
 def redis_command(*args):
     url = env("UPSTASH_REDIS_REST_URL").rstrip("/")
     token = env("UPSTASH_REDIS_REST_TOKEN")
-
     req = urllib.request.Request(
         url,
         data=json_bytes(list(args)),
@@ -86,27 +68,15 @@ def redis_command(*args):
             "Content-Type": "application/json",
         },
     )
-
     try:
-        with urllib.request.urlopen(req, timeout=10) as response:
-            result = json.loads(
-                response.read().decode("utf-8")
-            )
-
+        with urllib.request.urlopen(req, timeout=5) as response:
+            result = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(
-            "utf-8",
-            errors="replace"
-        )
-        raise RuntimeError(
-            f"Redis HTTP {exc.code}: {detail[:500]}"
-        )
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Redis HTTP {exc.code}: {detail[:500]}")
 
     if "error" in result:
-        raise RuntimeError(
-            f"Redis error: {result['error']}"
-        )
-
+        raise RuntimeError(f"Redis error: {result['error']}")
     return result.get("result")
 
 
@@ -115,49 +85,28 @@ def claim_key(playfab_id):
 
 
 def reserve_claim(playfab_id):
-    # Only one request can reserve this Player ID.
-    result = redis_command(
-        "SET",
-        claim_key(playfab_id),
-        "processing",
-        "NX",
-    )
-
-    return result == "OK"
+    return redis_command("SET", claim_key(playfab_id), "processing", "NX") == "OK"
 
 
 def finish_claim(playfab_id):
-    redis_command(
-        "SET",
-        claim_key(playfab_id),
-        "claimed",
-    )
+    redis_command("SET", claim_key(playfab_id), "claimed")
 
 
 def get_claim_status(playfab_id):
-    return redis_command(
-        "GET",
-        claim_key(playfab_id),
-    )
+    return redis_command("GET", claim_key(playfab_id))
 
 
 # DISCORD API
-
-def discord_api(method, path, payload=None):
+def discord_api(method, path, payload=None, timeout=10):
     token = env("DISCORD_BOT_TOKEN")
-
     return api_request(
         method,
         "https://discord.com/api/v10" + path,
         payload,
-        headers={
-            "Authorization": f"Bot {token}",
-        },
-        timeout=10,
+        headers={"Authorization": f"Bot {token}"},
+        timeout=timeout,
     )
 
-
-# REGISTER COMMAND
 
 def register_discord_command():
     command = {
@@ -165,7 +114,6 @@ def register_discord_command():
         "description": "Claim your Stump Tag Reborn reward",
         "type": 1,
     }
-
     return discord_api(
         "POST",
         f"/applications/{APPLICATION_ID}/guilds/{GUILD_ID}/commands",
@@ -173,99 +121,44 @@ def register_discord_command():
     )
 
 
-# VERIFY DISCORD SIGNATURE
-
 def verify_discord_request(headers, body):
     signature = headers.get("X-Signature-Ed25519")
     timestamp = headers.get("X-Signature-Timestamp")
-
     if not signature or not timestamp:
         return False
-
     try:
         public_key = env("DISCORD_PUBLIC_KEY")
-
-        VerifyKey(
-            bytes.fromhex(public_key)
-        ).verify(
+        VerifyKey(bytes.fromhex(public_key)).verify(
             timestamp.encode("utf-8") + body,
             bytes.fromhex(signature),
         )
-
         return True
-
     except (ValueError, BadSignatureError, RuntimeError):
         return False
 
 
-# EDIT ORIGINAL RESPONSE
+def message_response(content):
+    # type 4 = reply right away, flags 64 = only the user sees it
+    return jsonify({"type": 4, "data": {"content": content, "flags": 64}})
 
-def edit_original_response(application_id, token, content):
-    url = (
-        f"https://discord.com/api/v10/webhooks/"
-        f"{application_id}/{token}/messages/@original"
-    )
-
-    return api_request(
-        "PATCH",
-        url,
-        {"content": content},
-        timeout=10,
-    )
-
-
-# PRIVATE RESPONSE
-
-def private_message_response(content):
-    return {
-        "type": 4,
-        "data": {
-            "content": content,
-            "flags": 64,
-        },
-    }
-
-
-# READ PLAYER ID FROM MODAL
 
 def get_text_input_value(components, wanted_id):
     for component in components or []:
-
         if component.get("type") == 1:
-            found = get_text_input_value(
-                component.get("components", []),
-                wanted_id,
-            )
-
+            found = get_text_input_value(component.get("components", []), wanted_id)
             if found is not None:
                 return found
-
         if component.get("custom_id") == wanted_id:
             return component.get("value")
-
     return None
 
 
-# GRANT PLAYFAB REWARD
-
 def grant_playfab_item(playfab_id):
-    title_id = env(
-        "PLAYFAB_TITLE_ID",
-        PLAYFAB_TITLE_ID
-    )
-
+    title_id = env("PLAYFAB_TITLE_ID", PLAYFAB_TITLE_ID)
     secret_key = env("PLAYFAB_SECRET_KEY")
+    item_id = env("REWARD_ITEM_ID", REWARD_ITEM_ID)
 
-    item_id = env(
-        "REWARD_ITEM_ID",
-        REWARD_ITEM_ID
-    )
-
-    url = (
-        f"https://{title_id}.playfabapi.com/"
-        "Server/GrantItemsToUsers"
-    )
-
+    url = f"https://{title_id}.playfabapi.com/Server/GrantItemsToUsers"
     payload = {
         "ItemGrants": [
             {
@@ -277,402 +170,151 @@ def grant_playfab_item(playfab_id):
     }
 
     result = api_request(
-        "POST",
-        url,
-        payload,
-        headers={
-            "X-SecretKey": secret_key,
-        },
-        timeout=15,
+        "POST", url, payload, headers={"X-SecretKey": secret_key}, timeout=8
     )
 
-    results = (
-        result.get("data", {})
-        .get("ItemGrantResults", [])
-    )
-
+    results = result.get("data", {}).get("ItemGrantResults", [])
     if not results:
-        raise RuntimeError(
-            "PlayFab returned no item grant results."
-        )
-
+        raise RuntimeError("PlayFab returned no item grant results.")
     if results[0].get("Result") is not True:
         raise RuntimeError(
-            f"PlayFab did not grant item {item_id}. "
-            f"Result: {results[0].get('Result')}"
+            f"PlayFab did not grant item {item_id}. Result: {results[0].get('Result')}"
         )
-
     return result
 
 
-# SEND CONFIRMATION DM
+def process_claim(interaction, player_id):
+    """Runs the whole claim and returns the text to show the user."""
+    data = interaction.get("data", {})
+    custom_id = data.get("custom_id", "")
+    original_channel = custom_id.split(":", 1)[1] if ":" in custom_id else ""
 
-def send_claim_dm(discord_user_id):
-    dm = discord_api(
-        "POST",
-        "/users/@me/channels",
-        {
-            "recipient_id": str(discord_user_id)
-        },
-    )
+    if original_channel != CLAIM_CHANNEL_ID:
+        return "This claim can only be completed in the designated claim channel."
 
-    discord_api(
-        "POST",
-        f"/channels/{dm['id']}/messages",
-        {
-            "content": (
-                "Thanks for playing Stump Tag Reborn! "
-                "Please restart your game"
+    if not player_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", player_id):
+        return "That Player ID doesn't look valid. Try again."
+
+    if not reserve_claim(player_id):
+        if get_claim_status(player_id) == "claimed":
+            return (
+                "You've already claimed your Discord reward! "
+                "Each Player ID can only claim once."
             )
-        },
-    )
-
-
-# PROCESS CLAIM
-
-def process_modal(interaction, player_id):
-    application_id = interaction["application_id"]
-    token = interaction["token"]
+        return (
+            "A claim for this Player ID is already processing "
+            "or needs moderator review."
+        )
 
     try:
-        data = interaction.get("data", {})
-        custom_id = data.get("custom_id", "")
-
-        original_channel = (
-            custom_id.split(":", 1)[1]
-            if ":" in custom_id else ""
-        )
-
-        if original_channel != CLAIM_CHANNEL_ID:
-            edit_original_response(
-                application_id,
-                token,
-                "This claim can only be completed in the designated claim channel.",
-            )
-            return
-
-        if not player_id or not re.fullmatch(
-            r"[A-Za-z0-9_-]{1,64}",
-            player_id,
-        ):
-            edit_original_response(
-                application_id,
-                token,
-                "That Player ID doesn't look valid. Try again.",
-            )
-            return
-
-        # CHECK AND RESERVE PLAYER CLAIM
-        if not reserve_claim(player_id):
-            status = get_claim_status(player_id)
-
-            if status == "claimed":
-                message = (
-                    "You've already claimed your Discord reward! "
-                    "Each Player ID can only claim once."
-                )
-            else:
-                message = (
-                    "A claim for this Player ID is already processing "
-                    "or needs moderator review."
-                )
-
-            edit_original_response(
-                application_id,
-                token,
-                message,
-            )
-            return
-
-        # GRANT REWARD
         print("CLAIM STARTED:", player_id)
-
         grant_playfab_item(player_id)
-
         print("PLAYFAB REWARD GRANTED:", player_id)
-
-        # SAVE SUCCESSFUL CLAIM
         finish_claim(player_id)
-
         print("CLAIM SAVED:", player_id)
-
-        # FIND DISCORD USER
-        user = interaction.get("member", {}).get("user", {})
-        user_id = user.get("id")
-
-        if not user_id:
-            user_id = interaction.get("user", {}).get("id")
-
-        # SEND DM
-        try:
-            if not user_id:
-                raise RuntimeError(
-                    "Could not find Discord user ID."
-                )
-
-            send_claim_dm(user_id)
-
-            message = (
-                "Reward granted! I've sent you a DM. "
-                "Please restart your game."
-            )
-
-        except Exception as dm_error:
-            print("DM ERROR:", repr(dm_error))
-
-            message = (
-                "Your reward was granted, but I couldn't DM you. "
-                "Enable DMs from server members."
-            )
-
-        edit_original_response(
-            application_id,
-            token,
-            message,
-        )
-
-        print("CLAIM FINISHED:", player_id)
-
     except Exception as exc:
+        # Keep the reservation so an uncertain PlayFab result is never granted twice.
         print("CLAIM ERROR:", repr(exc))
         print(traceback.format_exc())
+        return f"Claim failed: {str(exc)[:250]}. Contact a moderator."
 
-        # IMPORTANT:
-        # Keep the reservation if an error occurs.
-        # This prevents an uncertain PlayFab result
-        # from accidentally being granted twice.
+    return "Reward granted! Please restart your game."
 
-        try:
-            edit_original_response(
-                application_id,
-                token,
-                f"Claim failed: {str(exc)[:250]}. Contact a moderator.",
+
+def game_config():
+    return jsonify(
+        {
+            "version": "v2",
+            "playfabTitleId": 13CBFD,
+            "photonAppIdRealtime": 3028a7ad-f0ad-4fad-a71d-c86dc5aa87d1,
+            "photonAppIdVoice": 5ecbdd7b-3257-4f9a-ada9-dd68d9ab5c8f,
+        }
+    )
+
+
+def register_route():
+    try:
+        supplied = request.headers.get("Authorization", "")
+        if supplied != "Bearer " + env("SETUP_SECRET"):
+            return jsonify({"error": "Unauthorized"}), 401
+        result = register_discord_command()
+        return jsonify({"success": True, "command": result})
+    except Exception as exc:
+        print("REGISTRATION ERROR:", repr(exc))
+        print(traceback.format_exc())
+        return jsonify({"error": str(exc)}), 500
+
+
+def discord_route():
+    body = request.get_data()
+
+    if not verify_discord_request(request.headers, body):
+        return jsonify({"error": "Invalid Discord request signature"}), 401
+
+    try:
+        interaction = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    interaction_type = interaction.get("type")
+
+    # Discord endpoint verification
+    if interaction_type == 1:
+        return jsonify({"type": 1})
+
+    data = interaction.get("data", {})
+
+    # Slash command -> open the modal
+    if interaction_type == 2 and data.get("name") == "claimdiscord":
+        if str(interaction.get("channel_id", "")) != CLAIM_CHANNEL_ID:
+            return message_response(
+                "You can only use `/claimdiscord` in the designated claim channel."
             )
-
-        except Exception as edit_error:
-            print(
-                "DISCORD RESPONSE ERROR:",
-                repr(edit_error)
-            )
-
-
-# VERCEL HANDLER
-
-class handler(BaseHTTPRequestHandler):
-
-    def _send(self, status, payload=None):
-        body = (
-            b""
-            if payload is None
-            else json_bytes(payload)
-        )
-
-        self.send_response(status)
-        self.send_header(
-            "Content-Type",
-            "application/json"
-        )
-        self.send_header(
-            "Content-Length",
-            str(len(body))
-        )
-        self.end_headers()
-
-        if body:
-            self.wfile.write(body)
-
-    def do_GET(self):
-        # CONFIG FOR THE GAME (public values only)
-        if "config=1" in self.path:
-            self._send(
-                200,
-                {
-                    "version": "v2",
-                    "playfabTitleId": "13CBFD",
-                    "photonAppIdRealtime": "3028a7ad-f0ad-4fad-a71d-c86dc5aa87d1",
-                    "photonAppIdVoice": "5ecbdd7b-3257-4f9a-ada9-dd68d9ab5c8f",
-                },
-            )
-            return
-
-        self._send(
-            200,
+        return jsonify(
             {
-                "ok": True,
-                "service": "Stump Tag Reborn claim bot",
-            },
-        )
-
-    def do_POST(self):
-    def do_POST(self):
-
-        # REGISTER COMMAND
-        if "register=1" in self.path:
-            try:
-                supplied = self.headers.get(
-                    "Authorization",
-                    ""
-                )
-
-                expected = (
-                    "Bearer " + env("SETUP_SECRET")
-                )
-
-                if supplied != expected:
-                    self._send(
-                        401,
-                        {"error": "Unauthorized"},
-                    )
-                    return
-
-                result = register_discord_command()
-
-                self._send(
-                    200,
-                    {
-                        "success": True,
-                        "command": result,
-                    },
-                )
-
-            except Exception as exc:
-                print("REGISTRATION ERROR:", repr(exc))
-                print(traceback.format_exc())
-
-                self._send(
-                    500,
-                    {"error": str(exc)},
-                )
-
-            return
-
-        # READ DISCORD REQUEST
-        length = int(
-            self.headers.get("Content-Length", "0")
-        )
-
-        body = self.rfile.read(length)
-
-        if not verify_discord_request(
-            self.headers,
-            body,
-        ):
-            self._send(
-                401,
-                {"error": "Invalid Discord request signature"},
-            )
-            return
-
-        try:
-            interaction = json.loads(
-                body.decode("utf-8")
-            )
-
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._send(
-                400,
-                {"error": "Invalid JSON"},
-            )
-            return
-
-        # DISCORD ENDPOINT VERIFICATION
-        if interaction.get("type") == 1:
-            self._send(
-                200,
-                {"type": 1},
-            )
-            return
-
-        data = interaction.get("data", {})
-        interaction_type = interaction.get("type")
-
-        # SLASH COMMAND
-        if (
-            interaction_type == 2
-            and data.get("name") == "claimdiscord"
-        ):
-
-            if (
-                str(interaction.get("channel_id", ""))
-                != CLAIM_CHANNEL_ID
-            ):
-                self._send(
-                    200,
-                    private_message_response(
-                        "You can only use `/claimdiscord` in the designated claim channel."
-                    ),
-                )
-                return
-
-            self._send(
-                200,
-                {
-                    "type": 9,
-                    "data": {
-                        "custom_id": (
-                            f"claimdiscord:{CLAIM_CHANNEL_ID}"
-                        ),
-                        "title": "Claim your Discord reward",
-                        "components": [
-                            {
-                                "type": 1,
-                                "components": [
-                                    {
-                                        "type": 4,
-                                        "custom_id": "player_id",
-                                        "label": "Stump Tag Reborn Player ID",
-                                        "style": 1,
-                                        "min_length": 1,
-                                        "max_length": 64,
-                                        "placeholder": "Enter your Player ID",
-                                        "required": True,
-                                    }
-                                ],
-                            }
-                        ],
-                    },
+                "type": 9,
+                "data": {
+                    "custom_id": f"claimdiscord:{CLAIM_CHANNEL_ID}",
+                    "title": "Claim your Discord reward",
+                    "components": [
+                        {
+                            "type": 1,
+                            "components": [
+                                {
+                                    "type": 4,
+                                    "custom_id": "player_id",
+                                    "label": "Stump Tag Reborn Player ID",
+                                    "style": 1,
+                                    "min_length": 1,
+                                    "max_length": 64,
+                                    "placeholder": "Enter your Player ID",
+                                    "required": True,
+                                }
+                            ],
+                        }
+                    ],
                 },
-            )
-            return
-
-        # MODAL SUBMISSION
-        if (
-            interaction_type == 5
-            and str(
-                data.get("custom_id", "")
-            ).startswith("claimdiscord:")
-        ):
-
-            player_id = get_text_input_value(
-                data.get("components", []),
-                "player_id",
-            )
-
-            # ACKNOWLEDGE DISCORD FIRST
-            self._send(
-                200,
-                {
-                    "type": 5,
-                    "data": {
-                        "flags": 64
-                    },
-                },
-            )
-
-            # PROCESS CLAIM
-            process_modal(
-                interaction,
-                (player_id or "").strip(),
-            )
-
-            return
-
-        self._send(
-            200,
-            private_message_response(
-                "I don't recognize that command."
-            ),
+            }
         )
 
-    def log_message(self, format, *args):
-        return
+    # Modal submitted -> do the claim and reply (must finish within 3 seconds)
+    if interaction_type == 5 and str(data.get("custom_id", "")).startswith("claimdiscord:"):
+        player_id = get_text_input_value(data.get("components", []), "player_id")
+        text = process_claim(interaction, (player_id or "").strip())
+        return message_response(text)
+
+    return message_response("I don't recognize that command.")
+
+
+@app.route("/", defaults={"path": ""}, methods=["GET", "POST"])
+@app.route("/<path:path>", methods=["GET", "POST"])
+def entry(path):
+    if request.method == "GET":
+        if request.args.get("config") == "1":
+            return game_config()
+        return jsonify({"ok": True, "service": "Stump Tag Reborn claim bot"})
+
+    if request.args.get("register") == "1":
+        return register_route()
+
+    return discord_route()
